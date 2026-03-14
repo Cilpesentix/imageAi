@@ -1,0 +1,15 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+diffusers==0.30.3
+transformers==4.44.2
+accelerate==0.34.2
+torch==2.4.1
+torchvision==0.19.1
+Pillow==10.4.0
+python-dotenv==1.0.1
+pydantic==2.8.2
+numpy>=1.24
+# Multi-stage pipeline extras
+gfpgan>=1.3.8
+realesrgan>=0.3.0
+opencv-python>=4.8.0
