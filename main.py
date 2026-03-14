@@ -42,6 +42,20 @@ ENABLE_REFINER      = os.getenv("ENABLE_REFINER",      "true").lower() == "true"
 ENABLE_UPSCALER     = os.getenv("ENABLE_UPSCALER",     "true").lower() == "true"
 ENABLE_FACE_RESTORE = os.getenv("ENABLE_FACE_RESTORE", "true").lower() == "true"
 
+# Nudity filter — set NUDITY_THRESHOLD=0.0 to disable, 0.0–1.0 (default 0.5)
+# Any detected nude class whose confidence exceeds the threshold blocks the image.
+ENABLE_NUDITY_FILTER  = os.getenv("ENABLE_NUDITY_FILTER", "true").lower() == "true"
+NUDITY_THRESHOLD      = float(os.getenv("NUDITY_THRESHOLD", "0.5"))  # 0–1
+
+# NudeNet labels considered explicit (https://github.com/notAI-tech/NudeNet#classes)
+_EXPLICIT_LABELS = {
+    "EXPOSED_ANUS",
+    "EXPOSED_BREAST_F",
+    "EXPOSED_BUTTOCKS",
+    "EXPOSED_GENITALIA_F",
+    "EXPOSED_GENITALIA_M",
+}
+
 app = FastAPI(
     title="SD Multi-Stage Image Pipeline",
     description="Prompt â†’ SD Base â†’ Img2Img Refiner â†’ Real-ESRGAN Upscaler â†’ GFPGAN Face Restoration",
@@ -53,15 +67,20 @@ base_pipe:    Optional[StableDiffusionPipeline]       = None
 refiner_pipe: Optional[StableDiffusionImg2ImgPipeline] = None
 upsampler     = None   # RealESRGANer  (set when realesrgan is installed)
 face_restorer = None   # GFPGANer      (set when gfpgan is installed)
+nude_detector = None   # NudeDetector  (set when nudenet is installed)
+
+class _NudityBlockedError(Exception):
+    """Raised when NudeNet flags the image above the configured threshold."""
+
 
 # ── Job queue & store ─────────────────────────────────────────────────────────
 # jobs[job_id]:
-#   status:      "queued" | "processing" | "completed" | "failed"
+#   status:      "queued" | "processing" | "completed" | "failed" | "blocked"
 #   stage:       human-readable current stage (e.g. "SD Base generation")
 #   queue_pos:   position in queue (0 = currently processing)
 #   queued_at, started_at, finished_at: ISO-8601 UTC strings
 #   result:      dict with image_base64 + metadata  (completed only)
-#   error:       error message string               (failed only)
+#   error:       error message string               (failed / blocked only)
 jobs: Dict[str, Dict[str, Any]] = {}
 _job_queue: asyncio.Queue        # initialised in startup
 _executor = ThreadPoolExecutor(max_workers=1)  # single GPU worker
@@ -148,6 +167,17 @@ def load_pipelines() -> None:
     else:
         logger.info("[4/4] Face restorer disabled (ENABLE_FACE_RESTORE=false).")
 
+    # ── NudeNet nudity detector ──────────────────────────────────────────────
+    if ENABLE_NUDITY_FILTER:
+        try:
+            from nudenet import NudeDetector
+            nude_detector = NudeDetector()
+            logger.info(f"Nudity filter enabled (threshold={NUDITY_THRESHOLD}).")
+        except ImportError:
+            logger.warning("nudenet not installed — nudity filter disabled. Run: pip install nudenet")
+    else:
+        logger.info("Nudity filter disabled (ENABLE_NUDITY_FILTER=false).")
+
     logger.info("All pipeline stages initialised.")
 
 
@@ -170,6 +200,10 @@ async def _job_worker() -> None:
             jobs[job_id]["status"]      = "completed"
             jobs[job_id]["stage"]       = "Done"
             jobs[job_id]["result"]      = result
+        except _NudityBlockedError as exc:
+            jobs[job_id]["status"] = "blocked"
+            jobs[job_id]["stage"]  = "Blocked by nudity filter"
+            jobs[job_id]["error"]  = str(exc)
         except Exception as exc:
             logger.error(f"Job {job_id} failed: {exc}", exc_info=True)
             jobs[job_id]["status"] = "failed"
@@ -215,14 +249,14 @@ class JobAccepted(BaseModel):
 
 class JobStatus(BaseModel):
     job_id:      str
-    status:      str
+    status:      str  # queued | processing | completed | failed | blocked
     stage:       str
     queue_pos:   int
     queued_at:   str
     started_at:  Optional[str] = None
     finished_at: Optional[str] = None
     result:      Optional[Dict[str, Any]] = None
-    error:       Optional[str] = None
+    error:       Optional[str] = None  # message for failed / blocked
 
 
 class GenerationResponse(BaseModel):
@@ -252,11 +286,13 @@ async def health_check():
         "status": "ok",
         "device": DEVICE,
         "stages": {
-            "sd_base":      base_pipe       is not None,
-            "refiner":      refiner_pipe    is not None,
-            "upscaler":     upsampler       is not None,
-            "face_restore": face_restorer   is not None,
+            "sd_base":        base_pipe       is not None,
+            "refiner":        refiner_pipe    is not None,
+            "upscaler":       upsampler       is not None,
+            "face_restore":   face_restorer   is not None,
+            "nudity_filter":  nude_detector   is not None,
         },
+        "nudity_threshold": NUDITY_THRESHOLD if ENABLE_NUDITY_FILTER else None,
     }
 
 
@@ -327,6 +363,29 @@ def _run_pipeline_sync(job_id: str, request: GenerationRequest) -> Dict[str, Any
                 image = _to_pil(restored_bgr)
             stages_applied.append("face_restore")
 
+        # ── Nudity check (runs last, after all enhancement stages) ────────────
+        if nude_detector is not None:
+            _update("Nudity check")
+            # Write image to a temp buffer; NudeNet needs a file-like path or bytes
+            tmp_buf = io.BytesIO()
+            image.save(tmp_buf, format="PNG")
+            detections = nude_detector.detect(tmp_buf.getvalue())
+            # Each detection: {"class": str, "score": float, "box": [x,y,w,h]}
+            violations = [
+                d for d in detections
+                if d["class"] in _EXPLICIT_LABELS and d["score"] >= NUDITY_THRESHOLD
+            ]
+            if violations:
+                top = max(violations, key=lambda d: d["score"])
+                logger.warning(
+                    f"[{job_id}] Nudity blocked: {top['class']} confidence={top['score']:.2f}"
+                )
+                raise _NudityBlockedError(
+                    f"Nudity detected ({top['class']}: {top['score']*100:.0f}%)"
+                )
+
+    except _NudityBlockedError:
+        raise  # re-raise so the worker can set status='blocked'
     except Exception as exc:
         logger.error(f"[{job_id}] Pipeline failed: {exc}", exc_info=True)
         raise
