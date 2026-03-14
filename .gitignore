@@ -32,6 +32,10 @@ ENV/
 *.bin
 *.safetensors
 
+# Assets — track the logo, but not accidental large binaries dropped here
+!assets/
+!assets/logo.png
+
 # OS
 .DS_Store
 Thumbs.db

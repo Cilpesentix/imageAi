@@ -47,6 +47,21 @@ ENABLE_FACE_RESTORE = os.getenv("ENABLE_FACE_RESTORE", "true").lower() == "true"
 ENABLE_NUDITY_FILTER  = os.getenv("ENABLE_NUDITY_FILTER", "true").lower() == "true"
 NUDITY_THRESHOLD      = float(os.getenv("NUDITY_THRESHOLD", "0.5"))  # 0–1
 
+# Watermark ───────────────────────────────────────────────────────────────────
+# Place your logo at assets/logo.png (PNG with transparency recommended).
+# The watermark is stamped onto every generated image in the bottom-right corner.
+ENABLE_WATERMARK      = os.getenv("ENABLE_WATERMARK",   "true").lower() == "true"
+WATERMARK_LOGO_PATH   = os.getenv("WATERMARK_LOGO",     "assets/logo.png")
+WATERMARK_APP_NAME    = os.getenv("WATERMARK_APP_NAME", "Snivogram")
+# Logo height as a fraction of the generated image height (0.0–1.0)
+WATERMARK_SCALE       = float(os.getenv("WATERMARK_SCALE",   "0.06"))
+# Overall opacity of the entire watermark stamp (0=invisible, 255=opaque)
+WATERMARK_OPACITY     = int(os.getenv("WATERMARK_OPACITY",   "200"))
+# Padding from the edges in pixels
+WATERMARK_PADDING     = int(os.getenv("WATERMARK_PADDING",   "16"))
+
+_watermark_stamp: Optional[Image.Image] = None  # pre-built, cached at startup
+
 # NudeNet labels considered explicit (https://github.com/notAI-tech/NudeNet#classes)
 _EXPLICIT_LABELS = {
     "EXPOSED_ANUS",
@@ -68,6 +83,7 @@ refiner_pipe: Optional[StableDiffusionImg2ImgPipeline] = None
 upsampler     = None   # RealESRGANer  (set when realesrgan is installed)
 face_restorer = None   # GFPGANer      (set when gfpgan is installed)
 nude_detector = None   # NudeDetector  (set when nudenet is installed)
+
 
 class _NudityBlockedError(Exception):
     """Raised when NudeNet flags the image above the configured threshold."""
@@ -178,6 +194,20 @@ def load_pipelines() -> None:
     else:
         logger.info("Nudity filter disabled (ENABLE_NUDITY_FILTER=false).")
 
+    # ── Watermark stamp ───────────────────────────────────────────────────────
+    global _watermark_stamp
+    if ENABLE_WATERMARK:
+        _watermark_stamp = _build_watermark_stamp(WATERMARK_LOGO_PATH, logo_height_px=48)
+        if os.path.isfile(WATERMARK_LOGO_PATH):
+            logger.info(f"Watermark ready (logo={WATERMARK_LOGO_PATH}, app='{WATERMARK_APP_NAME}').")
+        else:
+            logger.warning(
+                f"Watermark logo not found at '{WATERMARK_LOGO_PATH}' — "
+                "text-only watermark will be used. Place logo.png in assets/."
+            )
+    else:
+        logger.info("Watermark disabled (ENABLE_WATERMARK=false).")
+
     logger.info("All pipeline stages initialised.")
 
 
@@ -270,13 +300,103 @@ class GenerationResponse(BaseModel):
 
 # â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 def _to_bgr(img: Image.Image) -> np.ndarray:
-    """PIL RGB â†’ numpy BGR (for Real-ESRGAN / GFPGAN)."""
+    """PIL RGB → numpy BGR (for Real-ESRGAN / GFPGAN)."""
     return np.array(img)[:, :, ::-1].copy()
 
 
 def _to_pil(arr: np.ndarray) -> Image.Image:
-    """numpy BGR â†’ PIL RGB."""
+    """numpy BGR → PIL RGB."""
     return Image.fromarray(arr[:, :, ::-1].copy())
+
+
+def _build_watermark_stamp(logo_path: str, logo_height_px: int) -> Image.Image:
+    """
+    Build the reusable watermark stamp: [logo icon] [App Name text].
+    Returns an RGBA image sized to fit, with WATERMARK_OPACITY baked in.
+    """
+    from PIL import ImageDraw, ImageFont
+
+    # ── Load & resize logo ────────────────────────────────────────────────────
+    if os.path.isfile(logo_path):
+        logo = Image.open(logo_path).convert("RGBA")
+        ratio = logo_height_px / logo.height
+        logo = logo.resize(
+            (max(1, int(logo.width * ratio)), logo_height_px),
+            Image.LANCZOS,
+        )
+    else:
+        # No logo file — create a blank placeholder so text still renders
+        logo = Image.new("RGBA", (0, logo_height_px), (0, 0, 0, 0))
+
+    # ── Font ──────────────────────────────────────────────────────────────────
+    font_size = max(12, int(logo_height_px * 0.85))
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont
+    for font_path in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",   # Linux
+        "C:/Windows/Fonts/arialbd.ttf",                            # Windows
+        "C:/Windows/Fonts/segoeui.ttf",
+    ]:
+        if os.path.isfile(font_path):
+            font = ImageFont.truetype(font_path, font_size)
+            break
+    else:
+        font = ImageFont.load_default()
+
+    # ── Measure text size ─────────────────────────────────────────────────────
+    dummy = Image.new("RGBA", (1, 1))
+    draw  = ImageDraw.Draw(dummy)
+    bbox  = draw.textbbox((0, 0), WATERMARK_APP_NAME, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+
+    gap     = max(6, logo_height_px // 4)  # space between logo and text
+    total_w = logo.width + (gap if logo.width else 0) + text_w
+    total_h = max(logo_height_px, text_h)
+
+    # ── Compose stamp ─────────────────────────────────────────────────────────
+    stamp = Image.new("RGBA", (total_w, total_h), (0, 0, 0, 0))
+
+    # Paste logo (vertically centred)
+    if logo.width:
+        logo_y = (total_h - logo_height_px) // 2
+        stamp.paste(logo, (0, logo_y), logo)
+
+    # Draw text (vertically centred, white with drop-shadow for legibility)
+    draw  = ImageDraw.Draw(stamp)
+    text_x = logo.width + (gap if logo.width else 0)
+    text_y = (total_h - text_h) // 2 - bbox[1]  # correct for baseline offset
+    # Shadow
+    draw.text((text_x + 1, text_y + 1), WATERMARK_APP_NAME, font=font, fill=(0, 0, 0, 160))
+    # Main text
+    draw.text((text_x, text_y), WATERMARK_APP_NAME, font=font, fill=(255, 255, 255, 255))
+
+    # ── Apply global opacity ──────────────────────────────────────────────────
+    r, g, b, a = stamp.split()
+    a = a.point(lambda v: int(v * WATERMARK_OPACITY / 255))
+    stamp = Image.merge("RGBA", (r, g, b, a))
+
+    return stamp
+
+
+def _apply_watermark(image: Image.Image) -> Image.Image:
+    """Composite the cached watermark stamp onto the bottom-right of image."""
+    global _watermark_stamp
+    if not ENABLE_WATERMARK or _watermark_stamp is None:
+        return image
+
+    # Rebuild stamp if image is a different size to what it was built for
+    target_h = max(20, int(image.height * WATERMARK_SCALE))
+    if _watermark_stamp.height != target_h:
+        _watermark_stamp = _build_watermark_stamp(WATERMARK_LOGO_PATH, target_h)
+
+    stamp = _watermark_stamp
+    pad   = WATERMARK_PADDING
+    x = image.width  - stamp.width  - pad
+    y = image.height - stamp.height - pad
+
+    base = image.convert("RGBA")
+    base.paste(stamp, (x, y), stamp)
+    return base.convert("RGB")
 
 
 # â”€â”€ Routes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -291,6 +411,7 @@ async def health_check():
             "upscaler":       upsampler       is not None,
             "face_restore":   face_restorer   is not None,
             "nudity_filter":  nude_detector   is not None,
+            "watermark":      ENABLE_WATERMARK and _watermark_stamp is not None,
         },
         "nudity_threshold": NUDITY_THRESHOLD if ENABLE_NUDITY_FILTER else None,
     }
@@ -389,6 +510,9 @@ def _run_pipeline_sync(job_id: str, request: GenerationRequest) -> Dict[str, Any
     except Exception as exc:
         logger.error(f"[{job_id}] Pipeline failed: {exc}", exc_info=True)
         raise
+
+    # ── Watermark ─────────────────────────────────────────────────────────────
+    image = _apply_watermark(image)
 
     buf = io.BytesIO()
     image.save(buf, format="PNG")
