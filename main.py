@@ -1,8 +1,12 @@
 ﻿import io
 import os
+import uuid
+import asyncio
 import base64
 import logging
-from typing import List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -49,6 +53,18 @@ base_pipe:    Optional[StableDiffusionPipeline]       = None
 refiner_pipe: Optional[StableDiffusionImg2ImgPipeline] = None
 upsampler     = None   # RealESRGANer  (set when realesrgan is installed)
 face_restorer = None   # GFPGANer      (set when gfpgan is installed)
+
+# ── Job queue & store ─────────────────────────────────────────────────────────
+# jobs[job_id]:
+#   status:      "queued" | "processing" | "completed" | "failed"
+#   stage:       human-readable current stage (e.g. "SD Base generation")
+#   queue_pos:   position in queue (0 = currently processing)
+#   queued_at, started_at, finished_at: ISO-8601 UTC strings
+#   result:      dict with image_base64 + metadata  (completed only)
+#   error:       error message string               (failed only)
+jobs: Dict[str, Dict[str, Any]] = {}
+_job_queue: asyncio.Queue        # initialised in startup
+_executor = ThreadPoolExecutor(max_workers=1)  # single GPU worker
 
 
 def load_pipelines() -> None:
@@ -135,9 +151,41 @@ def load_pipelines() -> None:
     logger.info("All pipeline stages initialised.")
 
 
+async def _job_worker() -> None:
+    """Background coroutine: processes one job at a time from the queue."""
+    global _job_queue
+    loop = asyncio.get_event_loop()
+    while True:
+        job_id, req = await _job_queue.get()
+        # Update queue positions for all still-queued jobs
+        for jid, jdata in jobs.items():
+            if jdata["status"] == "queued" and jid != job_id:
+                jdata["queue_pos"] = max(0, jdata["queue_pos"] - 1)
+        jobs[job_id]["status"]     = "processing"
+        jobs[job_id]["stage"]      = "Starting pipeline"
+        jobs[job_id]["queue_pos"]  = 0
+        jobs[job_id]["started_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            result = await loop.run_in_executor(_executor, _run_pipeline_sync, job_id, req)
+            jobs[job_id]["status"]      = "completed"
+            jobs[job_id]["stage"]       = "Done"
+            jobs[job_id]["result"]      = result
+        except Exception as exc:
+            logger.error(f"Job {job_id} failed: {exc}", exc_info=True)
+            jobs[job_id]["status"] = "failed"
+            jobs[job_id]["stage"]  = "Failed"
+            jobs[job_id]["error"]  = str(exc)
+        finally:
+            jobs[job_id]["finished_at"] = datetime.now(timezone.utc).isoformat()
+            _job_queue.task_done()
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
+    global _job_queue
     load_pipelines()
+    _job_queue = asyncio.Queue()
+    asyncio.create_task(_job_worker())
 
 
 # â”€â”€ Schemas â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -156,6 +204,25 @@ class GenerationRequest(BaseModel):
     guidance_scale:      float = Field(7.5,  ge=1.0, le=20.0)
     upscale_factor:      float = Field(2.0,  ge=1.0, le=8.0,  description="Upscale multiplier (4.0=2K, 8.0=4K from 512px base)")
     seed: Optional[int] = Field(None, description="Fixed seed for reproducibility")
+
+
+class JobAccepted(BaseModel):
+    job_id:     str
+    status:     str = "queued"
+    queue_pos:  int
+    status_url: str
+
+
+class JobStatus(BaseModel):
+    job_id:      str
+    status:      str
+    stage:       str
+    queue_pos:   int
+    queued_at:   str
+    started_at:  Optional[str] = None
+    finished_at: Optional[str] = None
+    result:      Optional[Dict[str, Any]] = None
+    error:       Optional[str] = None
 
 
 class GenerationResponse(BaseModel):
@@ -193,12 +260,14 @@ async def health_check():
     }
 
 
-@app.post("/generate", response_model=GenerationResponse)
-async def generate_image(request: GenerationRequest):
+def _run_pipeline_sync(job_id: str, request: GenerationRequest) -> Dict[str, Any]:
+    """Blocking pipeline – runs inside ThreadPoolExecutor."""
+    def _update(stage: str) -> None:
+        jobs[job_id]["stage"] = stage
+        logger.info(f"[{job_id}] {stage}")
+
     if base_pipe is None:
-        raise HTTPException(status_code=503, detail="Pipeline not loaded yet.")
-    if request.width % 8 != 0 or request.height % 8 != 0:
-        raise HTTPException(status_code=400, detail="Width and height must be multiples of 8.")
+        raise RuntimeError("Pipeline not loaded yet.")
 
     seed = request.seed if request.seed is not None else int(
         torch.randint(0, 2**32 - 1, (1,)).item()
@@ -212,8 +281,7 @@ async def generate_image(request: GenerationRequest):
     )
 
     try:
-        # â”€â”€ Stage 1: SD Base â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        logger.info(f"Stage 1 | SD Base | prompt='{request.prompt[:60]}' seed={seed}")
+        _update(f"Stage 1/4 — SD Base generation (seed={seed})")
         base_result = base_pipe(
             prompt=enhanced_prompt,
             negative_prompt=request.negative_prompt,
@@ -226,9 +294,8 @@ async def generate_image(request: GenerationRequest):
         image: Image.Image = base_result.images[0]
         stages_applied.append("sd_base")
 
-        # â”€â”€ Stage 2: Img2Img Refiner â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if refiner_pipe is not None:
-            logger.info(f"Stage 2 | Refiner (strength={request.refiner_strength})")
+            _update(f"Stage 2/4 — Img2Img refiner (strength={request.refiner_strength})")
             refiner_generator = torch.Generator(device=DEVICE).manual_seed(seed)
             refiner_result = refiner_pipe(
                 prompt=enhanced_prompt,
@@ -242,16 +309,14 @@ async def generate_image(request: GenerationRequest):
             image = refiner_result.images[0]
             stages_applied.append("refiner")
 
-        # â”€â”€ Stage 3: Real-ESRGAN Upscaler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if upsampler is not None and request.upscale_factor > 1.0:
-            logger.info(f"Stage 3 | Upscale Ã—{request.upscale_factor}")
+            _update(f"Stage 3/4 — Real-ESRGAN upscale ×{request.upscale_factor}")
             out_bgr, _ = upsampler.enhance(_to_bgr(image), outscale=request.upscale_factor)
             image = _to_pil(out_bgr)
             stages_applied.append(f"upscaler_x{request.upscale_factor}")
 
-        # â”€â”€ Stage 4: GFPGAN Face Restoration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if face_restorer is not None:
-            logger.info("Stage 4 | GFPGAN face restoration")
+            _update("Stage 4/4 — GFPGAN face restoration")
             _, _, restored_bgr = face_restorer.enhance(
                 _to_bgr(image),
                 has_aligned=False,
@@ -262,21 +327,67 @@ async def generate_image(request: GenerationRequest):
                 image = _to_pil(restored_bgr)
             stages_applied.append("face_restore")
 
-    except Exception as e:
-        logger.error(f"Pipeline failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Image generation failed. Check server logs.")
+    except Exception as exc:
+        logger.error(f"[{job_id}] Pipeline failed: {exc}", exc_info=True)
+        raise
 
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     out_w, out_h = image.size
 
-    return GenerationResponse(
-        image_base64=base64.b64encode(buf.getvalue()).decode(),
-        prompt=request.prompt,
-        seed=seed,
-        width=out_w,
-        height=out_h,
-        stages_applied=stages_applied,
+    return {
+        "image_base64":   base64.b64encode(buf.getvalue()).decode(),
+        "prompt":         request.prompt,
+        "seed":           seed,
+        "width":          out_w,
+        "height":         out_h,
+        "stages_applied": stages_applied,
+    }
+
+
+@app.post("/generate", response_model=JobAccepted, status_code=202)
+async def generate_image(request: GenerationRequest):
+    if base_pipe is None:
+        raise HTTPException(status_code=503, detail="Pipeline not loaded yet.")
+    if request.width % 8 != 0 or request.height % 8 != 0:
+        raise HTTPException(status_code=400, detail="Width and height must be multiples of 8.")
+
+    job_id = str(uuid.uuid4())
+    queue_pos = _job_queue.qsize() + 1  # position behind any currently-processing job
+    jobs[job_id] = {
+        "status":      "queued",
+        "stage":       "Waiting in queue",
+        "queue_pos":   queue_pos,
+        "queued_at":   datetime.now(timezone.utc).isoformat(),
+        "started_at":  None,
+        "finished_at": None,
+        "result":      None,
+        "error":       None,
+    }
+    await _job_queue.put((job_id, request))
+    logger.info(f"Job {job_id} queued (position {queue_pos})")
+    return JobAccepted(
+        job_id=job_id,
+        queue_pos=queue_pos,
+        status_url=f"/status/{job_id}",
+    )
+
+
+@app.get("/status/{job_id}", response_model=JobStatus)
+async def get_job_status(job_id: str):
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return JobStatus(
+        job_id=job_id,
+        status=job["status"],
+        stage=job["stage"],
+        queue_pos=job["queue_pos"],
+        queued_at=job["queued_at"],
+        started_at=job["started_at"],
+        finished_at=job["finished_at"],
+        result=job["result"],
+        error=job["error"],
     )
 
 
