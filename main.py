@@ -16,7 +16,20 @@ from PIL import Image
 import transformers.utils as _tu
 if not hasattr(_tu, "FLAX_WEIGHTS_NAME"):
     _tu.FLAX_WEIGHTS_NAME = "flax_model.msgpack"
-
+# Compatibility shim: basicsr==1.4.2 imports rgb_to_grayscale from
+# torchvision.transforms.functional_tensor which was removed in torchvision>=0.17.
+# Expose a stub module so basicsr (and gfpgan/realesrgan which depend on it) can import.
+import sys as _sys
+import types as _types
+if "torchvision.transforms.functional_tensor" not in _sys.modules:
+    try:
+        import torchvision.transforms.functional_tensor  # noqa: F401 (exists on old versions)
+    except ModuleNotFoundError:
+        import torchvision.transforms.functional as _tvf_new
+        _ft_stub = _types.ModuleType("torchvision.transforms.functional_tensor")
+        _ft_stub.rgb_to_grayscale = _tvf_new.rgb_to_grayscale
+        _sys.modules["torchvision.transforms.functional_tensor"] = _ft_stub
+        del _tvf_new, _ft_stub
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field

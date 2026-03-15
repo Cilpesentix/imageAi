@@ -10,8 +10,12 @@ python-dotenv==1.0.1
 pydantic==2.8.2
 numpy>=1.24
 # Multi-stage pipeline extras
+# basicsr and facexlib must be installed before gfpgan/realesrgan
+basicsr>=1.4.2
+facexlib>=0.3.0
 gfpgan>=1.3.8
 realesrgan>=0.3.0
-opencv-python>=4.8.0
+# Use headless build — no display libraries needed on a server
+opencv-python-headless>=4.8.0
 # Nudity filter
 nudenet>=3.4.2

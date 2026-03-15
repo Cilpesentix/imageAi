@@ -76,7 +76,10 @@ sudo -u imageai venv/bin/pip install \
     torch==2.4.1+cpu torchvision==0.19.1+cpu \
     --index-url https://download.pytorch.org/whl/cpu
 
-sudo -u imageai venv/bin/pip install -r requirements.txt
+# Use --extra-index-url so pip resolves torch==2.4.1 against the CPU wheel
+# index and does not pull the default CUDA build from PyPI.
+sudo -u imageai venv/bin/pip install -r requirements.txt \
+    --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 ### GPU server (NVIDIA CUDA 12.1)
