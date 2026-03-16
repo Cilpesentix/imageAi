@@ -1,5 +1,27 @@
-﻿import io
-import os
+﻿import os
+
+# ── Redirect HuggingFace cache BEFORE any HF/diffusers/transformers import ──
+# huggingface_hub locks its cache path at module-level the moment it is first
+# imported. Setting HF_HOME here (before all other imports) guarantees that
+# downloads never land on the C: system drive regardless of how the server is
+# invoked. The .env value is a fallback for deployments where the OS env var
+# is not set at the system level.
+_hf_home = os.environ.get("HF_HOME")
+if not _hf_home:
+    # Read only the HF_HOME line from .env without importing dotenv yet
+    _env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if os.path.isfile(_env_path):
+        with open(_env_path) as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line.startswith("HF_HOME="):
+                    _hf_home = _line.split("=", 1)[1].strip()
+                    break
+if _hf_home:
+    os.environ["HF_HOME"] = _hf_home
+    os.makedirs(_hf_home, exist_ok=True)
+
+import io
 import uuid
 import asyncio
 import base64
@@ -33,11 +55,7 @@ if "torchvision.transforms.functional_tensor" not in _sys.modules:
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from diffusers import (
-    StableDiffusionPipeline,
-    StableDiffusionImg2ImgPipeline,
-    DPMSolverMultistepScheduler,
-)
+from diffusers import DPMSolverMultistepScheduler
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -47,6 +65,7 @@ logger = logging.getLogger(__name__)
 
 # â”€â”€ Config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 BASE_MODEL_ID       = os.getenv("MODEL_ID",         "runwayml/stable-diffusion-v1-5")
+REFINER_MODEL_ID    = os.getenv("REFINER_MODEL_ID", "")  # e.g. stabilityai/stable-diffusion-xl-refiner-1.0
 HF_TOKEN            = os.getenv("HF_TOKEN")
 DEVICE              = "cuda" if torch.cuda.is_available() else "cpu"
 TORCH_DTYPE         = torch.float16 if DEVICE == "cuda" else torch.float32
@@ -91,8 +110,8 @@ app = FastAPI(
 )
 
 # â”€â”€ Global pipeline handles â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-base_pipe:    Optional[StableDiffusionPipeline]       = None
-refiner_pipe: Optional[StableDiffusionImg2ImgPipeline] = None
+base_pipe:    Optional[Any] = None
+refiner_pipe: Optional[Any] = None
 upsampler     = None   # RealESRGANer  (set when realesrgan is installed)
 face_restorer = None   # GFPGANer      (set when gfpgan is installed)
 nude_detector = None   # NudeDetector  (set when nudenet is installed)
@@ -118,47 +137,87 @@ _executor = ThreadPoolExecutor(max_workers=1)  # single GPU worker
 def load_pipelines() -> None:
     global base_pipe, refiner_pipe, upsampler, face_restorer
 
-    # â”€â”€ Stage 1: SD Base â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # Import specific pipeline classes directly — avoids auto_pipeline.py
+    # which unconditionally imports HunyuanDiT -> MT5Tokenizer and crashes
+    # when sentencepiece is absent or transformers version does not export it.
+    from diffusers import (
+        StableDiffusionXLPipeline,
+        StableDiffusionXLImg2ImgPipeline,
+        StableDiffusionPipeline,
+        StableDiffusionImg2ImgPipeline,
+    )
+
     logger.info(f"[1/4] Loading base model '{BASE_MODEL_ID}' on {DEVICE}...")
-    base_pipe = StableDiffusionPipeline.from_pretrained(
-        BASE_MODEL_ID,
+
+    # Detect architecture from MODEL_ID and pick the right pipeline class
+    model_id_lower = BASE_MODEL_ID.lower()
+    is_xl = "xl" in model_id_lower or "sdxl" in model_id_lower
+    BasePipelineCls = StableDiffusionXLPipeline if is_xl else StableDiffusionPipeline
+    RefinerPipelineCls = StableDiffusionXLImg2ImgPipeline if is_xl else StableDiffusionImg2ImgPipeline
+
+    load_kwargs = dict(
         torch_dtype=TORCH_DTYPE,
-        safety_checker=None,
-        requires_safety_checker=False,
         token=HF_TOKEN or None,
     )
+    if not is_xl:
+        load_kwargs["safety_checker"] = None
+        load_kwargs["requires_safety_checker"] = False
+
+    base_pipe = BasePipelineCls.from_pretrained(BASE_MODEL_ID, **load_kwargs)
     base_pipe.scheduler = DPMSolverMultistepScheduler.from_config(
         base_pipe.scheduler.config, use_karras_sigmas=True
     )
     base_pipe = base_pipe.to(DEVICE)
     if DEVICE == "cuda":
         base_pipe.enable_attention_slicing()
-    logger.info("[1/4] Base model ready.")
+    logger.info(f"[1/4] Base model ready ({type(base_pipe).__name__}).")
 
-    # â”€â”€ Stage 2: Img2Img Refiner (reuses components from base â€” zero extra RAM)
     if ENABLE_REFINER:
-        logger.info("[2/4] Building img2img refiner (shares base model weights)...")
-        refiner_pipe = StableDiffusionImg2ImgPipeline(
-            vae=base_pipe.vae,
-            text_encoder=base_pipe.text_encoder,
-            tokenizer=base_pipe.tokenizer,
-            unet=base_pipe.unet,
-            scheduler=base_pipe.scheduler,
-            safety_checker=None,
-            feature_extractor=base_pipe.feature_extractor,
-            requires_safety_checker=False,
-        )
+        if REFINER_MODEL_ID:
+            logger.info(f"[2/4] Loading refiner model '{REFINER_MODEL_ID}' on {DEVICE}...")
+            refiner_load_kwargs = dict(torch_dtype=TORCH_DTYPE, token=HF_TOKEN or None)
+            if not is_xl:
+                refiner_load_kwargs["safety_checker"] = None
+                refiner_load_kwargs["requires_safety_checker"] = False
+            refiner_pipe = RefinerPipelineCls.from_pretrained(REFINER_MODEL_ID, **refiner_load_kwargs)
+            refiner_pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                refiner_pipe.scheduler.config, use_karras_sigmas=True
+            )
+        else:
+            logger.info("[2/4] REFINER_MODEL_ID not set — building refiner by sharing base model weights...")
+            if is_xl:
+                refiner_pipe = RefinerPipelineCls(
+                    vae=base_pipe.vae,
+                    text_encoder=base_pipe.text_encoder,
+                    text_encoder_2=base_pipe.text_encoder_2,
+                    tokenizer=base_pipe.tokenizer,
+                    tokenizer_2=base_pipe.tokenizer_2,
+                    unet=base_pipe.unet,
+                    scheduler=base_pipe.scheduler,
+                )
+            else:
+                refiner_pipe = RefinerPipelineCls(
+                    vae=base_pipe.vae,
+                    text_encoder=base_pipe.text_encoder,
+                    tokenizer=base_pipe.tokenizer,
+                    unet=base_pipe.unet,
+                    scheduler=base_pipe.scheduler,
+                    safety_checker=None,
+                    feature_extractor=base_pipe.feature_extractor,
+                    requires_safety_checker=False,
+                )
         refiner_pipe = refiner_pipe.to(DEVICE)
-        logger.info("[2/4] Refiner ready.")
+        if DEVICE == "cuda":
+            refiner_pipe.enable_attention_slicing()
+        logger.info(f"[2/4] Refiner ready ({type(refiner_pipe).__name__}).")
     else:
         logger.info("[2/4] Refiner disabled (ENABLE_REFINER=false).")
 
-    # â”€â”€ Stage 3: Real-ESRGAN Upscaler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # Stage 3: Real-ESRGAN Upscaler
     if ENABLE_UPSCALER:
         try:
             from basicsr.archs.rrdbnet_arch import RRDBNet
             from realesrgan import RealESRGANer
-
             rrdb = RRDBNet(
                 num_in_ch=3, num_out_ch=3,
                 num_feat=64, num_block=23, num_grow_ch=32, scale=4,
@@ -174,15 +233,14 @@ def load_pipelines() -> None:
             )
             logger.info("[3/4] Real-ESRGAN upscaler ready.")
         except ImportError:
-            logger.warning("[3/4] realesrgan not installed â€” upscaler skipped. Run: pip install realesrgan")
+            logger.warning("[3/4] realesrgan not installed - upscaler skipped. Run: pip install realesrgan")
     else:
         logger.info("[3/4] Upscaler disabled (ENABLE_UPSCALER=false).")
 
-    # â”€â”€ Stage 4: GFPGAN Face Restorer â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # Stage 4: GFPGAN Face Restorer
     if ENABLE_FACE_RESTORE:
         try:
             from gfpgan import GFPGANer
-
             face_restorer = GFPGANer(
                 model_path="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
                 upscale=1,
@@ -192,22 +250,22 @@ def load_pipelines() -> None:
             )
             logger.info("[4/4] GFPGAN face restorer ready.")
         except ImportError:
-            logger.warning("[4/4] gfpgan not installed â€” face restoration skipped. Run: pip install gfpgan")
+            logger.warning("[4/4] gfpgan not installed - face restoration skipped. Run: pip install gfpgan")
     else:
         logger.info("[4/4] Face restorer disabled (ENABLE_FACE_RESTORE=false).")
 
-    # ── NudeNet nudity detector ──────────────────────────────────────────────
+    # NudeNet nudity detector
     if ENABLE_NUDITY_FILTER:
         try:
             from nudenet import NudeDetector
             nude_detector = NudeDetector()
             logger.info(f"Nudity filter enabled (threshold={NUDITY_THRESHOLD}).")
         except ImportError:
-            logger.warning("nudenet not installed — nudity filter disabled. Run: pip install nudenet")
+            logger.warning("nudenet not installed - nudity filter disabled. Run: pip install nudenet")
     else:
         logger.info("Nudity filter disabled (ENABLE_NUDITY_FILTER=false).")
 
-    # ── Watermark stamp ───────────────────────────────────────────────────────
+    # Watermark stamp
     global _watermark_stamp
     if ENABLE_WATERMARK:
         _watermark_stamp = _build_watermark_stamp(WATERMARK_LOGO_PATH, logo_height_px=48)
@@ -215,14 +273,13 @@ def load_pipelines() -> None:
             logger.info(f"Watermark ready (logo={WATERMARK_LOGO_PATH}, app='{WATERMARK_APP_NAME}').")
         else:
             logger.warning(
-                f"Watermark logo not found at '{WATERMARK_LOGO_PATH}' — "
-                "text-only watermark will be used. Place logo.png in assets/."
+                f"Watermark logo not found at '{WATERMARK_LOGO_PATH}' -"
+                " text-only watermark will be used. Place logo.png in assets/."
             )
     else:
         logger.info("Watermark disabled (ENABLE_WATERMARK=false).")
 
     logger.info("All pipeline stages initialised.")
-
 
 async def _job_worker() -> None:
     """Background coroutine: processes one job at a time from the queue."""
@@ -264,22 +321,37 @@ async def startup_event() -> None:
     _job_queue = asyncio.Queue()
     asyncio.create_task(_job_worker())
 
+    refiner_label = (
+        REFINER_MODEL_ID if REFINER_MODEL_ID
+        else f"(shares weights of {BASE_MODEL_ID})"
+    )
+    upscaler_label = "RealESRGAN_x4plus" if upsampler is not None else "disabled"
+    logger.info("=" * 60)
+    logger.info("  Loaded models:")
+    logger.info(f"    Base     : {BASE_MODEL_ID}")
+    logger.info(f"    Refiner  : {refiner_label  if ENABLE_REFINER  else 'disabled'}")
+    logger.info(f"    Upscaler : {upscaler_label}")
+    logger.info(f"    Face     : {'GFPGAN' if face_restorer is not None else 'disabled'}")
+    logger.info("=" * 60)
+
 
 # â”€â”€ Schemas â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 class GenerationRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=1000, description="Text prompt")
     negative_prompt: Optional[str] = Field(
-        "blurry, low quality, distorted, deformed, ugly, bad anatomy, "
-        "extra limbs, watermark, text, logo, oversaturated, flat, cartoon",
+        "cartoon, anime, illustration, painting, drawing, render, cgi, 3d, "
+        "blurry, low quality, low resolution, distorted, deformed, ugly, "
+        "bad anatomy, extra limbs, watermark, text, logo, oversaturated, "
+        "plastic, doll, unrealistic, airbrushed",
         max_length=1000,
     )
-    width:               int   = Field(512,  ge=256, le=1024, description="Width in pixels (multiple of 8)")
-    height:              int   = Field(512,  ge=256, le=1024, description="Height in pixels (multiple of 8)")
+    width:               int   = Field(1024, ge=256, le=2048, description="Width in pixels (multiple of 8). Use 1024 for SDXL, 512 for SD 1.x")
+    height:              int   = Field(1024, ge=256, le=2048, description="Height in pixels (multiple of 8). Use 1024 for SDXL, 512 for SD 1.x")
     num_inference_steps: int   = Field(40,   ge=10,  le=100,  description="Base denoising steps")
     refiner_steps:       int   = Field(20,   ge=5,   le=50,   description="Refiner img2img steps")
     refiner_strength:    float = Field(0.35, ge=0.1, le=0.9,  description="Refiner denoising strength (lower = subtler)")
-    guidance_scale:      float = Field(7.5,  ge=1.0, le=20.0)
-    upscale_factor:      float = Field(2.0,  ge=1.0, le=8.0,  description="Upscale multiplier (4.0=2K, 8.0=4K from 512px base)")
+    guidance_scale:      float = Field(5.0,  ge=1.0, le=20.0, description="CFG scale. 5-6 for SDXL photorealism, 7-8 for SD 1.x")
+    upscale_factor:      float = Field(2.0,  ge=1.0, le=4.0,  description="Upscale multiplier")
     seed: Optional[int] = Field(None, description="Fixed seed for reproducibility")
 
 
@@ -445,10 +517,19 @@ def _run_pipeline_sync(job_id: str, request: GenerationRequest) -> Dict[str, Any
     generator = torch.Generator(device=DEVICE).manual_seed(seed)
     stages_applied: List[str] = []
 
-    enhanced_prompt = (
-        request.prompt
-        + ", highly detailed, photorealistic, 8k, sharp focus, professional photography"
-    )
+    # Detect if the loaded pipeline is SDXL to apply the right prompt style
+    is_xl = "XL" in type(base_pipe).__name__
+    if is_xl:
+        quality_suffix = (
+            ", RAW photo, realistic, hyperrealistic, photorealistic, "
+            "ultra-detailed, sharp focus, cinematic lighting, "
+            "shot on Sony A7R IV, 85mm lens, f/1.4, natural skin texture"
+        )
+    else:
+        quality_suffix = (
+            ", highly detailed, photorealistic, 8k, sharp focus, professional photography"
+        )
+    enhanced_prompt = request.prompt + quality_suffix
 
     try:
         _update(f"Stage 1/4 — SD Base generation (seed={seed})")

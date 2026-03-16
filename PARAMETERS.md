@@ -56,7 +56,7 @@ Things you **don't** want in the image. The model steers away from these.
 
 Width of the generated image in pixels before upscaling.
 
-**Note:** Larger values (`768`, `1024`) produce more detailed images but use significantly more VRAM and take longer. Start with `512` for fastest results.
+**Note:** Use `512` for SD 1.x models (default). Use `1024` for SDXL and SD 3.5 models — they were trained at that resolution and produce poor results at 512.
 
 ---
 
@@ -68,7 +68,7 @@ Width of the generated image in pixels before upscaling.
 | **Default** | `512` |
 | **Range** | `256` – `1024` (must be a multiple of 8) |
 
-Height of the generated image in pixels before upscaling.
+Height of the generated image in pixels before upscaling. Use `1024` when using SDXL or SD 3.5 models.
 
 ---
 
